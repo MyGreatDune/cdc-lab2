@@ -14,8 +14,10 @@ PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8
 lock = threading.Lock()                         # only one thread at a time may use the data below
 lamport = 0                                     # Lamport clock of this node
 vc = {NODE_ID: 0}                               # vector clock: node -> how many of its events we know about
-log = []                                        # chat messages in the order this node received them
-seen_ids = set()                                # ids of all messages in the log, to find duplicates
+log = []                                        # chat messages in the order this node shows them
+in_log = {}                                     # node -> how many of its messages are in our log
+waiting = []                                    # messages that came too early: something before them is missing
+seen_ids = set()                                # ids of all messages we got (shown or waiting), to find duplicates
 outbox = {peer: queue.Queue() for peer in PEERS}    # requests waiting to be sent, one queue per peer
 
 
@@ -55,25 +57,50 @@ def say(text):
     with lock:
         lamport += 1                                        # sending is an event
         vc[NODE_ID] += 1
-        message = {"id": str(uuid.uuid4()), "text": text, "from": NODE_ID,
-                   "lamport": lamport, "vc": dict(vc)}      # dict(vc) is a copy: our clock will change later
+        message = {"id": str(uuid.uuid4()), "text": text, "from": NODE_ID, "lamport": lamport,
+                   "vc": dict(vc), "seen": dict(in_log)}    # dict(...) is a copy: our data will change later
         seen_ids.add(message["id"])
-        log.append(message)
+        add_to_log(message)
         send_to_all("/message", message)
 
 
 def receive(message):
-    """Another node sent us its message."""
-    global lamport
+    """Another node sent us its message. Show it now, or keep it until nothing before it is missing."""
     with lock:
         if message["id"] in seen_ids:                       # a repeated copy is not an event: ignore it
             return
-        lamport = max(lamport, message["lamport"]) + 1      # receiving is an event
-        for node, count in message["vc"].items():
-            vc[node] = max(vc.get(node, 0), count)          # learn what the sender knew
-        vc[NODE_ID] += 1
         seen_ids.add(message["id"])
-        log.append(message)
+        waiting.append(message)
+        i = 0
+        while i < len(waiting):
+            if nothing_missing(waiting[i]):
+                show(waiting.pop(i))
+                i = 0                                       # others may have waited for this one: start again
+            else:
+                i += 1
+
+
+def nothing_missing(message):
+    """True if we have at least as many messages from every node as the sender had when it wrote this one."""
+    for node, count in message["seen"].items():
+        if in_log.get(node, 0) < count:
+            return False
+    return True
+
+
+def show(message):
+    """Put a message from another node into the log. Only now it counts as received."""
+    global lamport
+    lamport = max(lamport, message["lamport"]) + 1          # receiving is an event
+    for node, count in message["vc"].items():
+        vc[node] = max(vc.get(node, 0), count)              # learn what the sender knew
+    vc[NODE_ID] += 1
+    add_to_log(message)
+
+
+def add_to_log(message):
+    log.append(message)
+    in_log[message["from"]] = in_log.get(message["from"], 0) + 1
 
 
 # ----------------------------------------------------------------------------- HTTP
