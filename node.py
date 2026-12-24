@@ -13,6 +13,7 @@ PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8
 
 lock = threading.Lock()                         # only one thread at a time may use the data below
 lamport = 0                                     # Lamport clock of this node
+vc = {NODE_ID: 0}                               # vector clock: node -> how many of its events we know about
 log = []                                        # chat messages in the order this node received them
 seen_ids = set()                                # ids of all messages in the log, to find duplicates
 outbox = {peer: queue.Queue() for peer in PEERS}    # requests waiting to be sent, one queue per peer
@@ -53,7 +54,9 @@ def say(text):
     global lamport
     with lock:
         lamport += 1                                        # sending is an event
-        message = {"id": str(uuid.uuid4()), "text": text, "from": NODE_ID, "lamport": lamport}
+        vc[NODE_ID] += 1
+        message = {"id": str(uuid.uuid4()), "text": text, "from": NODE_ID,
+                   "lamport": lamport, "vc": dict(vc)}      # dict(vc) is a copy: our clock will change later
         seen_ids.add(message["id"])
         log.append(message)
         send_to_all("/message", message)
@@ -66,6 +69,9 @@ def receive(message):
         if message["id"] in seen_ids:                       # a repeated copy is not an event: ignore it
             return
         lamport = max(lamport, message["lamport"]) + 1      # receiving is an event
+        for node, count in message["vc"].items():
+            vc[node] = max(vc.get(node, 0), count)          # learn what the sender knew
+        vc[NODE_ID] += 1
         seen_ids.add(message["id"])
         log.append(message)
 
@@ -89,7 +95,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"node": NODE_ID})
         if self.path == "/log":
             with lock:
-                messages = [{"text": m["text"], "from": m["from"], "lamport": m["lamport"]} for m in log]
+                messages = [{"text": m["text"], "from": m["from"], "lamport": m["lamport"], "vc": m["vc"]}
+                            for m in log]
             return self.reply(200, {"messages": messages})
         self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
 
