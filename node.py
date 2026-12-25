@@ -3,6 +3,8 @@ import http.client
 import json
 import os
 import queue
+import signal
+import sys
 import threading
 import time
 import uuid
@@ -183,6 +185,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+signal.signal(signal.SIGTERM, lambda *args: sys.exit(0))      # "docker stop" sends SIGTERM: exit at once
 for p in PEERS:
     threading.Thread(target=sender, args=(p,), daemon=True).start()
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
