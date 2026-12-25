@@ -18,6 +18,8 @@ log = []                                        # chat messages in the order thi
 in_log = {}                                     # node -> how many of its messages are in our log
 waiting = []                                    # messages that came too early: something before them is missing
 seen_ids = set()                                # ids of all messages we got (shown or waiting), to find duplicates
+store = {}                                      # key -> list of versions {"value": ..., "vc": ...}
+my_writes = {}                                  # key -> the last counter this node used for this key
 outbox = {peer: queue.Queue() for peer in PEERS}    # requests waiting to be sent, one queue per peer
 
 
@@ -82,8 +84,13 @@ def receive(message):
 
 def nothing_missing(message):
     """True if we have at least as many messages from every node as the sender had when it wrote this one."""
-    for node, count in message["seen"].items():
-        if in_log.get(node, 0) < count:
+    return covers(in_log, message["seen"])
+
+
+def covers(x, y):
+    """True if x knows everything that y knows: no counter in y is larger than the same counter in x."""
+    for node, count in y.items():
+        if x.get(node, 0) < count:
             return False
     return True
 
@@ -101,6 +108,26 @@ def show(message):
 def add_to_log(message):
     log.append(message)
     in_log[message["from"]] = in_log.get(message["from"], 0) + 1
+
+
+# ----------------------------------------------------------------------------- key-value store
+
+def write(key, value, context):
+    """A client wrote a value on this node. context is the clock of what the client has read before."""
+    with lock:
+        my_writes[key] = max(my_writes.get(key, 0), context.get(NODE_ID, 0)) + 1    # never use a counter twice
+        version = {"value": value, "vc": {**context, NODE_ID: my_writes[key]}}
+        add_version(key, version)
+        send_to_all("/replicate", {"key": key, "version": version})
+
+
+def add_version(key, new):
+    """Add a version from a client or from another node. Newer replaces older, a conflict keeps both."""
+    versions = store.get(key, [])
+    for old in versions:
+        if covers(old["vc"], new["vc"]):                    # we already have this version or a newer one
+            return
+    store[key] = [old for old in versions if not covers(new["vc"], old["vc"])] + [new]
 
 
 # ----------------------------------------------------------------------------- HTTP
@@ -125,7 +152,11 @@ class Handler(BaseHTTPRequestHandler):
                 messages = [{"text": m["text"], "from": m["from"], "lamport": m["lamport"], "vc": m["vc"]}
                             for m in log]
             return self.reply(200, {"messages": messages})
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path.startswith("/kv/"):
+            with lock:
+                versions = store.get(self.path.removeprefix("/kv/"), [])
+            return self.reply(200, {"versions": versions})
+        self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path == "/say":                             # from a client
@@ -134,10 +165,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/message":                         # from another node
             receive(self.body())
             return self.reply(200, {"ok": True})
-        self.reply(404, {"error": "not implemented"})
+        if self.path == "/replicate":                       # from another node
+            body = self.body()
+            with lock:
+                add_version(body["key"], body["version"])
+            return self.reply(200, {"ok": True})
+        self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path.startswith("/kv/"):                    # from a client
+            body = self.body()
+            write(self.path.removeprefix("/kv/"), body["value"], body.get("context", {}))
+            return self.reply(200, {"ok": True})
+        self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
